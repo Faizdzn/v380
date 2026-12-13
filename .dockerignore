@@ -1,0 +1,7 @@
+.git
+v380-nodejs
+**/*.o
+v380/v380
+*.sln
+v380/v380.xcodeproj
+.env

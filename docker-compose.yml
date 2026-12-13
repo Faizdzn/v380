@@ -1,0 +1,23 @@
+services:
+  # RTSP server that re-publishes the camera stream.
+  # Watch it at rtsp://<docker-host>:8554/v380 (VLC, ffplay, Home Assistant, ...)
+  mediamtx:
+    image: bluenviron/mediamtx:latest
+    restart: unless-stopped
+    ports:
+      - "8554:8554"
+
+  v380:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      - mediamtx
+    environment:
+      V380_USER: admin
+      V380_PASSWORD: ${V380_PASSWORD:?set V380_PASSWORD in .env}
+      # Give both ADDR and ID to skip discovery (recommended inside Docker)
+      V380_ADDR: ${V380_ADDR:-}
+      V380_ID: ${V380_ID:-}
+      V380_MAC: ${V380_MAC:-}
+      V380_PORT: ${V380_PORT:-8800}
+      RTSP_URL: rtsp://mediamtx:8554/v380
