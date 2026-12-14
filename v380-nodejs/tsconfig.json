@@ -3,10 +3,12 @@
 		"module": "commonjs",
 		"target": "es2017",
 		"strict": true,
+		"esModuleInterop": true,
 		"allowJs": true,
 		"noImplicitAny": false,
 		"sourceMap": true,
-		"outDir": "build",
+		"rootDir": "./src",
+		"outDir": "./build",
 		"noUnusedLocals": true,
 		"noUnusedParameters": false,
 		"incremental": false

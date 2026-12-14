@@ -20,3 +20,4 @@ ipch
 *.o
 v380/v380
 *.xcuserstate
+.env

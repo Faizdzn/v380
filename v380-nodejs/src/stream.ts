@@ -1,6 +1,6 @@
 // import beamcoder = require('beamcoder');
-import * as ffmpeg from 'fluent-ffmpeg';
-import * as express from 'express';
+import ffmpeg from 'fluent-ffmpeg';
+import express from 'express';
 import { Socket } from 'net';
 import * as t from 'typebase';
 import * as stream from 'stream';

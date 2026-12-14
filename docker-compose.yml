@@ -13,7 +13,7 @@ services:
     depends_on:
       - mediamtx
     environment:
-      V380_USER: admin
+      V380_USER: ${V380_USERNAME:-admin}
       V380_PASSWORD: ${V380_PASSWORD:?set V380_PASSWORD in .env}
       # Give both ADDR and ID to skip discovery (recommended inside Docker)
       V380_ADDR: ${V380_ADDR:-}

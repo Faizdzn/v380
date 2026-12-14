@@ -1,0 +1,8 @@
+services:
+  v380-nodejs:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "4000:4000"   # must match serverPort in config.json
+    volumes:
+      - ./config.json:/app/config.json:ro
