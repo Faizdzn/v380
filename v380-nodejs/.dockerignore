@@ -3,3 +3,15 @@ build
 config.json
 .vscode
 *.log
+
+# Not needed in the build context (reduces transfer to the daemon)
+.git
+.gitignore
+Dockerfile
+docker-compose.yml
+.dockerignore
+README.md
+bun.lock
+tslint.json
+.editorconfig
+.prettierrc

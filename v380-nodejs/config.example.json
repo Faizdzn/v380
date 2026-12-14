@@ -1,9 +1,9 @@
 {
-  "cloud": false,            
-  "ip": "X.X.X.X",
+  "cloudIp": "",
+  "streamIp": "",
   "port": 8800,
-  "id": "XXXXXX",        
-  "username": "XXXXXX",  
-  "password": "XXXXXX",
+  "id": "",        
+  "username": "",  
+  "password": "",
   "serverPort": 4000
 }

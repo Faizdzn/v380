@@ -1,8 +1,22 @@
 services:
   v380-nodejs:
     build: .
+    image: v380-nodejs
+    container_name: v380-nodejs
     restart: unless-stopped
+
+    # The app spawns an ffmpeg child process per /video request. init runs a
+    # tiny PID 1 that reaps those children so they do not pile up as zombies.
+    init: true
+
     ports:
-      - "4000:4000"   # must match serverPort in config.json
+      - "4000:4000"   # host:container — must match serverPort in config.json
+
     volumes:
       - ./config.json:/app/config.json:ro
+
+    # Networking: the container dials OUT to the camera's LAN IP (streamIp,
+    # e.g. 192.168.1.7:8800) and to the cloud login server (cloudIp). Default
+    # bridge networking reaches both. On Linux, if the LAN camera is not
+    # reachable from the bridge, use host networking instead and drop "ports":
+    #   network_mode: host

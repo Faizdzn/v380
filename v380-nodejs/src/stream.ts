@@ -1,8 +1,7 @@
 // import beamcoder = require('beamcoder');
 import ffmpeg from 'fluent-ffmpeg';
 import express from 'express';
-import { Socket } from 'net';
-import * as t from 'typebase';
+import * as crypto from 'crypto';
 import * as stream from 'stream';
 
 interface IStreamInfo {
@@ -12,49 +11,66 @@ interface IStreamInfo {
 	_coll: IStreamInfo[];
 }
 
-const streamStruct = t.Struct.define([
-	['type', t.ui8],
-	['index', t.ui8],
-	['totalFrame', t.ui16],
-	['curFrame', t.ui16],
-	['len', t.ui16],
-]);
-
 let curId = 0;
 let width = 0;
 let height = 0;
 let fps = 0;
 let serverPort = 0;
+let mediaKey: Buffer | null = null;
+let mediaHeaderSize = 16; // bytes before the encrypted payload in a reassembled frame
 const app = express();
 
 // Workaround, need to rewrite to start stream when first client connected
 const TOTAL_PFRAME: number = 20;
 let pFrame: Buffer[] = [];
-let iFrame: Buffer;
+let iFrame: Buffer | null = null;
 
-export function init(listenPort: number, packet: any) {
-	width = packet.width;
-	height = packet.height;
-	fps = packet.maybeFps;
-	serverPort = listenPort;
-	console.log(`${width}x${height} @ ${fps} fps`);
-
-	app.listen(listenPort);
-	console.log(`Server started at port ${serverPort}`);
+// Media key = LE32(authTicket) || LE64(0x618123462c14795c) || LE32(0x82800df0)
+// (device version > 30). Derived from the login auth ticket only.
+export function deriveMediaKey(authTicket: number): Buffer {
+	// Constant 0x618123462c14795c stored little-endian = low word then high word.
+	const k = Buffer.alloc(16);
+	k.writeUInt32LE(authTicket >>> 0, 0);
+	k.writeUInt32LE(0x2c14795c, 4);
+	k.writeUInt32LE(0x61812346, 8);
+	k.writeUInt32LE(0x82800df0, 12);
+	return k;
 }
 
-function streamChunk(sock: Socket, size: number): Promise<Buffer> {
-	return new Promise((resolve, reject) => {
-		const getChunk = () => {
-			const data = sock.read(size);
-			if (data !== null) {
-				return resolve(data);
-			}
-			setTimeout(getChunk, 0);
-		};
+export function setMediaKey(key: Buffer | null) {
+	mediaKey = key;
+}
 
-		getChunk();
-	});
+// Version-20 "selective" layout: in every 80-byte group, the first four 16-byte
+// blocks (64 bytes) are AES-128-ECB encrypted; the trailing 16 bytes are plaintext.
+// Decrypts in place and returns the same buffer. If there is no key, returns as-is.
+function decryptSelective(payload: Buffer): Buffer {
+	if (!mediaKey) {
+		return payload;
+	}
+	const d = crypto.createDecipheriv('aes-128-ecb', mediaKey, null);
+	d.setAutoPadding(false);
+	for (let off = 0; off + 64 <= payload.length; off += 80) {
+		for (let i = 0; i < 4; i++) {
+			const q = off + i * 16;
+			d.update(payload.subarray(q, q + 16)).copy(payload, q);
+		}
+	}
+	return payload;
+}
+
+export function init(listenPort: number, packet: any, key?: Buffer) {
+	width = packet.width;
+	height = packet.height;
+	fps = packet.maybeFps || 20;
+	serverPort = listenPort;
+	if (key) {
+		mediaKey = key;
+	}
+	console.log(`${width}x${height} @ ${fps} fps${mediaKey ? ' (encrypted)' : ''}`);
+
+	app.listen(listenPort);
+	console.log(`Server started at port ${serverPort} — open http://localhost:${serverPort}/video/stream.flv`);
 }
 
 const vidStreams: IStreamInfo[] = [];
@@ -84,92 +100,64 @@ function removeStream(strm: IStreamInfo) {
 
 let videoPacketQueue: Buffer[] = [];
 let audioPacketQueue: Buffer[] = [];
-export async function handleStream(packet: Buffer, sock: Socket) {
-	const streamPacket = streamStruct.unpack(new t.Pointer(packet, 1));
 
-	if (streamPacket.len > 500 || !streamPacket.totalFrame || streamPacket.curFrame > streamPacket.totalFrame) {
-		console.error('Sanity check failed, bailing out');
-		return;
-	}
-	const streamData = await streamChunk(sock, streamPacket.len);
-
-	switch (streamPacket.type) {
-		case 0x00: // Probably I-frame
-			videoPacketQueue.push(streamData);
-			if (streamPacket.curFrame === streamPacket.totalFrame - 1) {
-				// console.log('i frame');
-				const concatBuff = Buffer.concat(videoPacketQueue);
-				iFrame = concatBuff;
-				pFrame = [];
-				for (const s of vidStreams) {
-					s.stream.write(concatBuff);
-				}
+// Called once per reassembled fragment. The caller parses the 12-byte fragment
+// header (0x7f, type, totalFrame, curFrame, len) and passes the fragment payload.
+// Fragments are reassembled per media frame (curFrame 0..totalFrame-1); the whole
+// frame is then stripped of its 16-byte media header and decrypted.
+export function handleFrame(type: number, totalFrame: number, curFrame: number, payload: Buffer) {
+	switch (type) {
+		case 0x28: // I-frame (keyframe)
+		case 0x29: // P-frame
+			if (curFrame === 0) {
 				videoPacketQueue = [];
 			}
-			break;
-		case 0x01: // Probably P-frame
-			// Video
-			videoPacketQueue.push(streamData);
-			if (streamPacket.curFrame === streamPacket.totalFrame - 1) {
-				// console.log('p frame');
-				const concatBuff = Buffer.concat(videoPacketQueue);
-				if (pFrame.length <= TOTAL_PFRAME) {
-					pFrame.push(concatBuff);
-				}
-
-				for (const s of vidStreams) {
-					if (s.hasIframe) {
-						s.stream.write(concatBuff);
+			videoPacketQueue.push(payload);
+			if (curFrame === totalFrame - 1) {
+				const whole = Buffer.concat(videoPacketQueue);
+				videoPacketQueue = [];
+				const body = decryptSelective(Buffer.from(whole.subarray(mediaHeaderSize)));
+				if (type === 0x28) {
+					iFrame = body;
+					pFrame = [];
+					for (const s of vidStreams) {
+						s.stream.write(body);
+						s.hasIframe = true;
+					}
+				} else {
+					if (pFrame.length <= TOTAL_PFRAME) {
+						pFrame.push(body);
+					}
+					for (const s of vidStreams) {
+						if (s.hasIframe) {
+							s.stream.write(body);
+						}
 					}
 				}
-				videoPacketQueue = [];
 			}
 			break;
 
-		case 0x16:
-			// Audio
-			audioPacketQueue.push(streamData);
-			if (streamPacket.curFrame === streamPacket.totalFrame - 1) {
-				// 20 bytes header
-				const concatBuff = Buffer.concat(audioPacketQueue).slice(20);
-				for (const s of audStreams) {
-					s.stream.write(concatBuff);
-				}
+		case 0x16: // Audio
+			if (curFrame === 0) {
 				audioPacketQueue = [];
+			}
+			audioPacketQueue.push(payload);
+			if (curFrame === totalFrame - 1) {
+				const whole = Buffer.concat(audioPacketQueue);
+				audioPacketQueue = [];
+				// Audio payload also sits behind the 16-byte media header.
+				const body = decryptSelective(Buffer.from(whole.subarray(mediaHeaderSize)));
+				for (const s of audStreams) {
+					s.stream.write(body);
+				}
 			}
 			break;
 
 		default:
-			console.log('unknown type', streamPacket.type);
+			// 0x6f/keepalive and unknown types are ignored.
+			break;
 	}
 }
-
-app.get('/audio/:filename', (req, res) => {
-	const newStream = createStream(audStreams);
-
-	res.contentType('flv');
-	const f = ffmpeg()
-		.format('flv')
-		.input(newStream.stream)
-		.withInputOption(['-f s16le', '-ar 8000', '-acodec adpcm_ima_ws', '-ac 1'])
-		.noVideo()
-		.audioBitrate('32k')
-		.audioCodec('aac')
-		.audioFrequency(8000)
-		.audioChannels(1)
-
-	f
-		.on('end', () => {
-			removeStream(newStream);
-		})
-		.on('error', (err) => {
-			console.log(err.message);
-			removeStream(newStream);
-		})
-		.pipe(res, { end: true });
-
-	console.log(f._getArguments());
-});
 
 app.get('/video/:filename', (req, res) => {
 	const newStream = createStream(vidStreams);
@@ -178,39 +166,46 @@ app.get('/video/:filename', (req, res) => {
 		for (const frame of pFrame) {
 			newStream.stream.write(frame);
 		}
+		newStream.hasIframe = true;
 	}
-	newStream.hasIframe = true;
 
 	res.contentType('flv');
 	const f = ffmpeg()
-		// input
 		.input(newStream.stream)
-		.withInputOption(['-vcodec h264', '-probesize 32', '-formatprobesize 0', '-avioflags direct', '-flags low_delay'])
+		// Decrypted elementary stream is HEVC/H.265 on this firmware.
+		.inputFormat('hevc')
+		.withInputOption(['-probesize 1000000', '-fflags +genpts', '-flags low_delay'])
 		.withInputFPS(fps)
-		.input(`http://localhost:${serverPort}/audio/stream.flv`)
-		// output
+		// Transcode to H.264 so browsers / common players can show it inside FLV.
 		.format('flv')
-		.flvmeta()
-		// .size(`${width}x${height}`)
-		// .videoBitrate('512k')
-		// .videoCodec('libx264')
-		.videoCodec('copy')
+		.videoCodec('libx264')
+		.outputOptions(['-preset ultrafast', '-tune zerolatency', '-pix_fmt yuv420p'])
 		.fps(fps)
-		// .noAudio()
-		.audioCodec('copy');
+		.noAudio();
 
 	f
+		.on('start', (cmd) => console.log('[ffmpeg] ' + cmd))
 		.on('end', () => {
 			removeStream(newStream);
 			console.log(`Stream ${newStream.id} stopped`);
 		})
 		.on('error', (err) => {
-			console.log(err.message);
+			console.log('[ffmpeg] ' + err.message);
 			removeStream(newStream);
-			console.log(`Stream ${newStream.id} stopped with error`);
 		})
 		.pipe(res, { end: true });
 
 	console.log(`Stream ${newStream.id} started`);
-	console.log(f._getArguments());
+});
+
+// Raw decrypted HEVC elementary stream (play with: ffplay -f hevc http://localhost:PORT/raw/stream.h265)
+app.get('/raw/:filename', (req, res) => {
+	const newStream = createStream(vidStreams);
+	if (iFrame) {
+		newStream.stream.write(iFrame);
+		newStream.hasIframe = true;
+	}
+	res.setHeader('Content-Type', 'video/H265');
+	newStream.stream.pipe(res);
+	req.on('close', () => removeStream(newStream));
 });
